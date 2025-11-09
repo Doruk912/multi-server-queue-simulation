@@ -4,18 +4,13 @@
 #include <random>
 #include <iomanip>
 #include <algorithm>
+#include <numeric>
 
 using namespace std;
 
 // ==================== CONFIGURATION CONSTANTS ====================
-// ****** MODIFY THESE CONSTANTS TO CHANGE SIMULATION PARAMETERS ******
-
-const int MIN_INTERARRIVAL_TIME = 1;    // Minimum time between customer arrivals (minutes)
-const int MAX_INTERARRIVAL_TIME = 5;    // Maximum time between customer arrivals (minutes)
-const int MIN_SERVICE_TIME = 2;         // Minimum service time (minutes)
-const int MAX_SERVICE_TIME = 8;         // Maximum service time (minutes)
 const int SERVER_COUNT = 2;             // Number of servers in the call center
-const int SIMULATION_TIME = 100;        // Total simulation time (minutes)
+const int SIMULATION_TIME = 100;        // Time after which arrivals stop (minutes)
 const int DISPLAY_INTERVAL = 10;        // Statistics display interval (minutes)
 
 // ==================== Customer Class ====================
@@ -31,8 +26,8 @@ public:
     int waitTime;
     int serverId;  // Track which server served this customer
 
-    Customer(int arrival, int service = 0)
-        : id(nextId++), arrivalTime(arrival), serviceTime(service),
+    Customer(int arrival)
+        : id(nextId++), arrivalTime(arrival), serviceTime(0),
           startServiceTime(-1), endServiceTime(-1), waitTime(0), serverId(-1) {}
 
     void assignService(int currentTime, int service, int serverNum) {
@@ -49,7 +44,7 @@ int Customer::nextId = 1;
 // ==================== Event Class ====================
 class Event {
 public:
-    enum Type { ARRIVAL, DEPARTURE };
+    enum Type { DEPARTURE, ARRIVAL };
     Type type;
     int time;
     Customer* customer;
@@ -58,12 +53,12 @@ public:
     Event(Type t, int tm, Customer* c, int sid = -1)
         : type(t), time(tm), customer(c), serverId(sid) {}
 
+    // Priority queue comparator: earliest time first; if equal, DEPARTURE before ARRIVAL
     bool operator<(const Event& other) const {
         if (time == other.time) {
-            // Process departures before arrivals at the same time
-            return type > other.type;
+            return type > other.type; // DEPARTURE (0) should be before ARRIVAL (1)
         }
-        return time > other.time; // Min heap
+        return time > other.time; // min-heap behavior
     }
 };
 
@@ -119,16 +114,20 @@ public:
 class CallCenter {
 private:
     int numServers;
-    int simulationTime;
+    int arrivalStopTime; // after this time no new arrivals are scheduled
     vector<Server*> servers;
     priority_queue<Event> FEL; // Future Event List
     queue<Customer*> waitingList;
-    vector<int> interArrivalTimes;
-    vector<int> serviceTimes;
     vector<Statistics> statisticsTable;
     vector<Customer*> allCustomers;
 
-    // Statistics
+    // Random/CDF tables
+    random_device rd;
+    mt19937 gen;
+    vector<pair<int,double>> interArrivalTable; // (time, probability)
+    vector<pair<int,double>> serviceTable;      // (time, probability)
+
+    // KPI accumulators
     int totalCustomersServed;
     int totalCustomersArrived;
     double totalWaitTime;
@@ -136,20 +135,43 @@ private:
     int maxQueueLength;
     int totalSystemTime;
 
-    random_device rd;
-    mt19937 gen;
+    // Additional accumulators for new KPIs
+    long long ticks;
+    long long queueSum;      // sum over ticks of queue length
+    long long systemSum;     // sum over ticks of number in system
+    int maxSystemSize;
 
 public:
-    CallCenter(int servers, int simTime)
-        : numServers(servers), simulationTime(simTime),
+    CallCenter(int serversCount, int simArrivalsStopTime)
+        : numServers(serversCount), arrivalStopTime(simArrivalsStopTime),
+          gen(rd()),
           totalCustomersServed(0), totalCustomersArrived(0),
           totalWaitTime(0), totalServiceTime(0), maxQueueLength(0),
-          totalSystemTime(0), gen(rd()) {
+          totalSystemTime(0),
+          ticks(0), queueSum(0), systemSum(0), maxSystemSize(0) {
 
         // Initialize servers
         for (int i = 0; i < numServers; i++) {
             this->servers.push_back(new Server(i + 1));
         }
+
+        // Default probability tables (can be adjusted)
+        interArrivalTable = {
+            {1, 0.10},
+            {2, 0.25},
+            {3, 0.30},
+            {4, 0.20},
+            {5, 0.15}
+        };
+
+        serviceTable = {
+            {2, 0.15},
+            {3, 0.20},
+            {4, 0.25},
+            {5, 0.20},
+            {6, 0.15},
+            {7, 0.05}
+        };
     }
 
     ~CallCenter() {
@@ -157,193 +179,170 @@ public:
         for (auto customer : allCustomers) delete customer;
     }
 
-    // Generate inter-arrival times using uniform distribution - TABULAR FORMAT
-    void generateInterArrivalTimes() {
-        int totalTime = 0;
-        uniform_int_distribution<> dist(MIN_INTERARRIVAL_TIME, MAX_INTERARRIVAL_TIME);
+    // Sample integer value from a (value, probability) table using CDF
+    int sampleFromCDF(const vector<pair<int,double>>& table) {
+        uniform_real_distribution<double> ur(0.0, 1.0);
+        double u = ur(gen);
+        double cumulative = 0.0;
+        for (const auto& p : table) {
+            cumulative += p.second;
+            if (u <= cumulative) return p.first;
+        }
+        return table.back().first;
+    }
 
+    // Generate inter-arrival times using the probability table (CDF)
+    void generateInterArrivalTimes_CDF_and_initFEL() {
+        int currentTime = 0;
         cout << "\n" << string(70, '=') << endl;
-        cout << "INTER-ARRIVAL TIMES GENERATION" << endl;
+        cout << "INTER-ARRIVAL TIMES GENERATION (from CDF)" << endl;
         cout << string(70, '=') << endl;
-        cout << "Distribution: UNIFORM [" << MIN_INTERARRIVAL_TIME << ", "
-             << MAX_INTERARRIVAL_TIME << "] minutes" << endl;
-        cout << string(70, '-') << endl;
         cout << left << setw(15) << "Customer ID"
              << setw(20) << "Inter-arrival"
              << setw(20) << "Cumulative Time" << endl;
         cout << string(70, '-') << endl;
 
-        // Generate customers until simulation time is reached
-        while (totalTime < simulationTime) {
-            int interArrival = dist(gen);
-            interArrivalTimes.push_back(interArrival);
-            totalTime += interArrival;
+        int customerCount = 0;
+        while (true) {
+            int inter = sampleFromCDF(interArrivalTable);
+            currentTime += inter;
+            if (currentTime > arrivalStopTime) break;
 
-            cout << left << setw(15) << interArrivalTimes.size()
-                 << setw(20) << (to_string(interArrival) + " min")
-                 << setw(20) << (to_string(totalTime) + " min") << endl;
+            Customer* customer = new Customer(currentTime);
+            allCustomers.push_back(customer);
+            FEL.push(Event(Event::ARRIVAL, currentTime, customer));
+            customerCount++;
+            totalCustomersArrived++;
+
+            cout << left << setw(15) << customerCount
+                 << setw(20) << (to_string(inter) + " min")
+                 << setw(20) << (to_string(currentTime) + " min") << endl;
         }
 
         cout << string(70, '-') << endl;
-        cout << "Total customers to arrive: " << interArrivalTimes.size() << endl;
+        cout << "Total arrival events created: " << customerCount << endl;
         cout << string(70, '=') << endl;
     }
 
-    // Generate service times using uniform distribution - TABULAR FORMAT
-    void generateServiceTimes() {
-        uniform_int_distribution<> dist(MIN_SERVICE_TIME, MAX_SERVICE_TIME);
-
-        // Generate service times for all potential customers
-        int numCustomers = interArrivalTimes.size();
-
-        cout << "\n" << string(50, '=') << endl;
-        cout << "SERVICE TIMES GENERATION" << endl;
-        cout << string(50, '=') << endl;
-        cout << "Distribution: UNIFORM [" << MIN_SERVICE_TIME << ", "
-             << MAX_SERVICE_TIME << "] minutes" << endl;
-        cout << string(50, '-') << endl;
-        cout << left << setw(20) << "Customer ID"
-             << setw(25) << "Service Time" << endl;
-        cout << string(50, '-') << endl;
-
-        for (int i = 0; i < numCustomers; i++) {
-            int service = dist(gen);
-            serviceTimes.push_back(service);
-
-            cout << left << setw(20) << (i + 1)
-                 << setw(25) << (to_string(service) + " minutes") << endl;
-        }
-
-        cout << string(50, '-') << endl;
-        cout << "Total service times generated: " << serviceTimes.size() << endl;
-        cout << string(50, '=') << endl;
-    }
-
-    // Initialize FEL with arrival events
-    void initializeFEL() {
-        int arrivalTime = 0;
-
+    // NEW: Generate and display service times for all customers
+    void generateAndDisplayServiceTimes() {
         cout << "\n" << string(70, '=') << endl;
-        cout << "INITIALIZING FUTURE EVENT LIST (FEL)" << endl;
+        cout << "SERVICE TIMES GENERATION (from CDF)" << endl;
         cout << string(70, '=') << endl;
+        cout << left << setw(15) << "Customer ID"
+             << setw(20) << "Arrival Time"
+             << setw(20) << "Service Time" << endl;
+        cout << string(70, '-') << endl;
 
-        for (size_t i = 0; i < interArrivalTimes.size(); i++) {
-            arrivalTime += interArrivalTimes[i];
-            if (arrivalTime >= simulationTime) {
-                cout << "Stopping at customer " << (i + 1)
-                     << " (arrival time " << arrivalTime
-                     << " >= simulation time " << simulationTime << ")" << endl;
-                break;
-            }
+        for (auto customer : allCustomers) {
+            int sTime = sampleFromCDF(serviceTable);
+            customer->serviceTime = sTime;
 
-            Customer* customer = new Customer(arrivalTime);
-            allCustomers.push_back(customer);
-            FEL.push(Event(Event::ARRIVAL, arrivalTime, customer));
-            totalCustomersArrived++;
+            cout << left << setw(15) << customer->id
+                 << setw(20) << (to_string(customer->arrivalTime) + " min")
+                 << setw(20) << (to_string(sTime) + " min") << endl;
         }
 
-        cout << "Total arrival events created: " << totalCustomersArrived << endl;
+        cout << string(70, '-') << endl;
+        cout << "Total service times generated: " << allCustomers.size() << endl;
         cout << string(70, '=') << endl;
+    }
+
+    // (Optional) Show tables used
+    void showProbabilityTables() {
+        cout << "\nInter-arrival probability table (value : prob):" << endl;
+        for (auto &p : interArrivalTable) cout << "  " << p.first << " : " << p.second << endl;
+        cout << "Service time probability table (value : prob):" << endl;
+        for (auto &p : serviceTable) cout << "  " << p.first << " : " << p.second << endl;
     }
 
     // Find available server
     Server* findAvailableServer() {
         for (auto server : servers) {
-            if (server->isAvailable()) {
-                return server;
-            }
+            if (server->isAvailable()) return server;
         }
         return nullptr;
     }
 
-    // Assign customer to server
+    // Assign customer to server (serviceTime must already be set in customer)
     void assignCustomerToServer(Customer* customer, Server* server, int currentTime) {
-        // Get service time for this customer
-        int serviceIndex = customer->id - 1;
-        if (serviceIndex >= serviceTimes.size()) {
-            serviceIndex = serviceTimes.size() - 1;
-        }
-        int serviceTime = serviceTimes[serviceIndex];
-
-        customer->assignService(currentTime, serviceTime, server->id);
+        // customer->serviceTime should be set (we set it before simulation)
+        customer->assignService(currentTime, customer->serviceTime, server->id);
         server->assignCustomer(customer);
-
         // Add departure event to FEL
-        FEL.push(Event(Event::DEPARTURE, customer->endServiceTime,
-                      customer, server->id));
+        FEL.push(Event(Event::DEPARTURE, customer->endServiceTime, customer, server->id));
     }
 
-    // Process departures
-    void processDepartures(int currentTime, vector<Event>& departuresNow) {
-        priority_queue<Event> tempFEL;
+    // Return true if any server is busy
+    bool anyServerBusy() {
+        for (auto s : servers) if (s->busy) return true;
+        return false;
+    }
 
+    // Process departures at currentTime and return how many processed
+    vector<Event> processDepartures(int currentTime) {
+        vector<Event> departuresNow;
         while (!FEL.empty()) {
-            Event event = FEL.top();
+            Event ev = FEL.top();
+            if (ev.time != currentTime || ev.type != Event::DEPARTURE) break;
             FEL.pop();
-
-            if (event.type == Event::DEPARTURE && event.time == currentTime) {
-                departuresNow.push_back(event);
-            } else {
-                tempFEL.push(event);
-            }
+            departuresNow.push_back(ev);
         }
 
-        FEL = tempFEL;
-
-        // Process each departure
+        // Actually free servers and update stats
         for (const auto& event : departuresNow) {
-            Server* server = servers[event.serverId - 1];
-            server->releaseCustomer();
+            int sid = event.serverId;
+            if (sid >= 1 && sid <= (int)servers.size()) {
+                Server* server = servers[sid - 1];
+                server->releaseCustomer();
+            }
             totalCustomersServed++;
             totalServiceTime += event.customer->serviceTime;
             totalWaitTime += event.customer->waitTime;
             totalSystemTime += (event.time - event.customer->arrivalTime);
         }
+
+        return departuresNow;
     }
 
-    // Process waiting customers
-    void processWaitingCustomers(int currentTime) {
+    // Process waiting customers (assign them to free servers if any)
+    int processWaitingCustomers(int currentTime) {
+        int assigned = 0;
         while (!waitingList.empty()) {
             Server* server = findAvailableServer();
             if (server == nullptr) break;
-
-            Customer* customer = waitingList.front();
-            waitingList.pop();
+            Customer* customer = waitingList.front(); waitingList.pop();
             assignCustomerToServer(customer, server, currentTime);
+            assigned++;
         }
+        return assigned;
     }
 
-    // Process arrivals
-    void processArrivals(int currentTime) {
-        priority_queue<Event> tempFEL;
+    // Process arrivals at currentTime; service time is already set
+    vector<Customer*> processArrivals(int currentTime) {
         vector<Customer*> arrivalsNow;
-
         while (!FEL.empty()) {
-            Event event = FEL.top();
+            Event ev = FEL.top();
+            if (ev.time != currentTime || ev.type != Event::ARRIVAL) break;
             FEL.pop();
-
-            if (event.type == Event::ARRIVAL && event.time == currentTime) {
-                arrivalsNow.push_back(event.customer);
-            } else {
-                tempFEL.push(event);
-            }
+            arrivalsNow.push_back(ev.customer);
         }
 
-        FEL = tempFEL;
-
-        // Process each arrival
+        // For each arrival: either assign or enqueue (service time already set)
         for (auto customer : arrivalsNow) {
             Server* server = findAvailableServer();
-            if (server != nullptr && waitingList.empty()) {
+            if (server != nullptr) {
                 assignCustomerToServer(customer, server, currentTime);
             } else {
                 waitingList.push(customer);
                 maxQueueLength = max(maxQueueLength, (int)waitingList.size());
             }
         }
+
+        return arrivalsNow;
     }
 
-    // Collect statistics
+    // Collect statistics for currentTime and update KPI accumulators
     void collectStatistics(int currentTime) {
         Statistics stats;
         stats.clock = currentTime;
@@ -364,40 +363,74 @@ public:
 
         stats.arrivalsInSystem = stats.customersInService + stats.customersWaiting;
         statisticsTable.push_back(stats);
+
+        // KPI accumulation
+        ticks++;
+        queueSum += stats.customersWaiting;
+        systemSum += stats.arrivalsInSystem;
+        maxSystemSize = max(maxSystemSize, stats.arrivalsInSystem);
+    }
+
+    // Tick log (concise)
+    void logTick(int currentTime, int arrivalsCount, int departuresCount) {
+        const Statistics& s = statisticsTable.back();
+        cout << "[t=" << setw(3) << currentTime << "] "
+             << "Arrivals=" << setw(2) << arrivalsCount << " "
+             << "Departures=" << setw(2) << departuresCount << " "
+             << "InService=" << setw(2) << s.customersInService << " "
+             << "Waiting=" << setw(2) << s.customersWaiting << " "
+             << "IdleSrv=" << setw(2) << s.serversIdle << endl;
     }
 
     // Run simulation
     void run() {
         cout << "\n" << string(80, '=') << endl;
-        cout << "STARTING CALL CENTER SIMULATION" << endl;
+        cout << "STARTING CALL CENTER SIMULATION (CDF-based arrivals & services)" << endl;
         cout << string(80, '=') << endl;
         cout << "Configuration:" << endl;
         cout << "  Number of Servers: " << numServers << endl;
-        cout << "  Simulation Time: " << simulationTime << " minutes" << endl;
-        cout << "  Inter-arrival Time: [" << MIN_INTERARRIVAL_TIME
-             << ", " << MAX_INTERARRIVAL_TIME << "] minutes" << endl;
-        cout << "  Service Time: [" << MIN_SERVICE_TIME
-             << ", " << MAX_SERVICE_TIME << "] minutes" << endl;
+        cout << "  Arrival stop time: " << arrivalStopTime << " minutes" << endl;
         cout << string(80, '=') << endl;
 
-        // Main simulation loop
-        for (int clock = 0; clock <= simulationTime; clock++) {
-            vector<Event> departuresNow;
+        // Main simulation loop: run while we still have future events, waiting customers or busy servers
+        int clock = 0;
+        while (!FEL.empty() || !waitingList.empty() || anyServerBusy()) {
+            // Advance clock to next event time if no events at current clock and servers idle and waiting empty:
+            if (FEL.empty()) {
+                // No more arrivals/departures scheduled, but there could be busy servers finishing later.
+                // Advance clock by 1 to let servers finish and stats accumulate.
+                // (Alternatively we could jump to next departure but we keep it simple tick-by-tick.)
+            } else {
+                int nextEventTime = FEL.top().time;
+                if (nextEventTime > clock && !anyServerBusy() && waitingList.empty()) {
+                    // Fast-forward clock to next event to avoid empty ticks
+                    clock = nextEventTime;
+                }
+            }
 
-            // Step 3a: Check for departures (finishing services)
-            processDepartures(clock, departuresNow);
+            // Step A: process departures at this clock
+            vector<Event> departures = processDepartures(clock);
 
-            // Step 3b: Process waiting customers
-            processWaitingCustomers(clock);
+            // Step B: assign waiting customers (some servers freed)
+            int assignedFromWaitingBefore = processWaitingCustomers(clock);
 
-            // Step 3c: Process new arrivals
-            processArrivals(clock);
+            // Step C: process arrivals scheduled at this clock
+            vector<Customer*> arrivals = processArrivals(clock);
 
-            // Collect statistics
+            // Step D: after arrivals, try again to assign waiting (arrivals may have been queued)
+            int assignedFromWaitingAfter = processWaitingCustomers(clock);
+
+            // Step E: collect statistics for this tick (after all assignments)
             collectStatistics(clock);
+
+            // Logging for this tick
+            logTick(clock, (int)arrivals.size(), (int)departures.size());
+
+            // Advance clock by 1 minute
+            clock++;
         }
 
-        cout << "\nSimulation completed!" << endl;
+        cout << "\nSimulation completed! (All events processed and system empty)" << endl;
     }
 
     // Display statistics table
@@ -424,7 +457,7 @@ public:
         }
 
         // Display last time point if not already displayed
-        if ((statisticsTable.size() - 1) % interval != 0) {
+        if (!statisticsTable.empty()) {
             const auto& stats = statisticsTable.back();
             cout << left << setw(8) << stats.clock
                  << setw(14) << stats.arrivalsInSystem
@@ -436,7 +469,7 @@ public:
     }
 
     // Display server status details
-    void displayServerStatus() {
+        void displayServerStatus() {
         cout << "\n" << string(90, '=') << endl;
         cout << "SERVER STATUS AT END OF SIMULATION" << endl;
         cout << string(90, '=') << endl;
@@ -451,13 +484,13 @@ public:
             cout << "  Total Customers Served: " << server->customersServed << endl;
             cout << "  Total Service Time: " << server->totalServiceTime << " minutes" << endl;
             cout << "  Total Idle Time: " << server->idleTime << " minutes" << endl;
-            double utilization = (double)server->totalServiceTime / simulationTime * 100.0;
+            double utilization = (double)server->totalServiceTime / max(1, (int)ticks) * 100.0;
             cout << fixed << setprecision(2);
-            cout << "  Utilization: " << utilization << "%" << endl;
+            cout << "  Utilization (of simulated ticks): " << utilization << "%" << endl;
         }
     }
 
-    // Display final statistics
+    // Display final statistics including new KPIs
     void displayFinalStatistics() {
         cout << "\n" << string(90, '=') << endl;
         cout << "FINAL STATISTICS SUMMARY" << endl;
@@ -466,15 +499,30 @@ public:
         cout << "\nCustomer Statistics:" << endl;
         cout << "  Total Customers Arrived: " << totalCustomersArrived << endl;
         cout << "  Total Customers Served: " << totalCustomersServed << endl;
-        cout << "  Customers Still in System: " << (totalCustomersArrived - totalCustomersServed) << endl;
+        int stillInSystem = totalCustomersArrived - totalCustomersServed;
+        cout << "  Customers Still in System: " << stillInSystem << endl;
         cout << "  Customers in Queue: " << waitingList.size() << endl;
         cout << "  Maximum Queue Length: " << maxQueueLength << endl;
+        cout << "  Maximum System Size (time-aggregated): " << maxSystemSize << endl;
 
         if (totalCustomersServed > 0) {
-            cout << fixed << setprecision(2);
+            cout << fixed << setprecision(3);
             cout << "\n  Average Wait Time: " << (totalWaitTime / totalCustomersServed) << " minutes" << endl;
             cout << "  Average Service Time: " << (totalServiceTime / totalCustomersServed) << " minutes" << endl;
             cout << "  Average System Time: " << (totalSystemTime / totalCustomersServed) << " minutes" << endl;
+        }
+
+        // New KPIs
+        if (ticks > 0) {
+            double avgQueueLength = (double)queueSum / (double)ticks;
+            double avgNumberInSystem = (double)systemSum / (double)ticks;
+            double throughputPerMin = (double)totalCustomersServed / (double)ticks;
+            cout << "\nAdditional KPIs (time-averaged over simulated ticks):" << endl;
+            cout << fixed << setprecision(4);
+            cout << "  Average Queue Length (Lq): " << avgQueueLength << endl;
+            cout << "  Average Number in System (L): " << avgNumberInSystem << endl;
+            cout << "  Throughput (customers/min): " << throughputPerMin << endl;
+            cout << "  Total simulated ticks counted: " << ticks << endl;
         }
 
         cout << "\n" << string(90, '-') << endl;
@@ -483,37 +531,26 @@ public:
         cout << left << setw(12) << "Server ID"
              << setw(18) << "Customers Served"
              << setw(18) << "Service Time"
-             << setw(18) << "Idle Time"
-             << setw(18) << "Utilization %" << endl;
+             << setw(18) << "Idle Time" << endl;
         cout << string(90, '-') << endl;
 
         int totalServed = 0;
         for (auto server : servers) {
-            double utilization = (double)server->totalServiceTime / simulationTime * 100.0;
             cout << left << setw(12) << server->id
                  << setw(18) << server->customersServed
                  << setw(18) << server->totalServiceTime
-                 << setw(18) << server->idleTime
-                 << fixed << setprecision(2) << setw(18) << utilization << endl;
+                 << setw(18) << server->idleTime << endl;
             totalServed += server->customersServed;
         }
 
         cout << string(90, '-') << endl;
-        double avgUtilization = 0;
-        for (auto server : servers) {
-            avgUtilization += (double)server->totalServiceTime / simulationTime;
-        }
-        avgUtilization = (avgUtilization / numServers) * 100.0;
-
         cout << "Total customers served by all servers: " << totalServed << endl;
-        cout << fixed << setprecision(2);
-        cout << "Average server utilization: " << avgUtilization << "%" << endl;
 
         cout << "\n" << string(90, '=') << endl;
     }
 
     // Display detailed customer information INCLUDING SERVER ID
-        void displayCustomerDetails() {
+    void displayCustomerDetails() {
         cout << "\n" << string(110, '=') << endl;
         cout << "DETAILED CUSTOMER INFORMATION" << endl;
         cout << string(110, '=') << endl;
@@ -572,22 +609,22 @@ int main() {
     cout << "========================================" << endl;
     cout << "\nSimulation Configuration:" << endl;
     cout << "  Server Count: " << SERVER_COUNT << endl;
-    cout << "  Simulation Time: " << SIMULATION_TIME << " minutes" << endl;
-    cout << "  Inter-arrival Time Range: [" << MIN_INTERARRIVAL_TIME
-         << ", " << MAX_INTERARRIVAL_TIME << "] minutes" << endl;
-    cout << "  Service Time Range: [" << MIN_SERVICE_TIME
-         << ", " << MAX_SERVICE_TIME << "] minutes" << endl;
-    cout << "========================================" << endl;
+    cout << "  Arrival stop time: " << SIMULATION_TIME << " minutes" << endl;
+    cout << string(40, '-') << endl;
 
     // Create call center
     CallCenter callCenter(SERVER_COUNT, SIMULATION_TIME);
 
-    // Generate probabilistic data
-    callCenter.generateInterArrivalTimes();
-    callCenter.generateServiceTimes();
+    // Show probability tables
+    callCenter.showProbabilityTables();
 
-    // Initialize and run simulation
-    callCenter.initializeFEL();
+    // Generate probabilistic arrivals (CDF) and initialize FEL
+    callCenter.generateInterArrivalTimes_CDF_and_initFEL();
+
+    // NEW: Generate and display service times for all customers BEFORE simulation
+    callCenter.generateAndDisplayServiceTimes();
+
+    // Run simulation (arrivals have been scheduled up to SIMULATION_TIME; simulation runs until system empty)
     callCenter.run();
 
     // Display results
